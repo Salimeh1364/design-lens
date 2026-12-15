@@ -34,6 +34,12 @@ const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"] as const;
 /** Rejects a declared body before it is parsed. Base64 makes a 10 MB image larger than 10 MB of JSON. */
 const MAX_BODY_BYTES = 16_000_000;
+/**
+ * One clock for every retry and the fallback model. The SDK would otherwise
+ * start a fresh 90s timer on each attempt, so the worst case could run for
+ * several minutes.
+ */
+const GEMINI_BUDGET_MS = 90_000;
 
 /** Uses GEMINI_MODEL when it looks like a model id, otherwise the default vision model. */
 function resolveModelId(): string {
@@ -51,11 +57,22 @@ function modelsToTry(): string[] {
   return models;
 }
 
-/** Logs the error name and HTTP status only, so keys and page contents stay out of the log. */
+/**
+ * The provider status enum, such as UNAVAILABLE, when the SDK put the JSON
+ * body in the error message. The free-text message can echo the prompt, so
+ * only this short token is logged.
+ */
+function providerReason(error: ApiError): string | undefined {
+  const match = /"status"\s*:\s*"([A-Z0-9_]{1,40})"/.exec(error.message);
+  return match?.[1];
+}
+
+/** Logs the error name, HTTP status, and provider reason. Keys and page contents stay out of the log. */
 function logFailure(error: unknown) {
   const name = error instanceof Error ? error.name : "unknown";
   const status = error instanceof ApiError ? error.status : undefined;
-  console.error("analyze_failed", { name, status });
+  const reason = error instanceof ApiError ? providerReason(error) : undefined;
+  console.error("analyze_failed", { name, status, reason });
 }
 
 /** True when the designer cancelled the request or the HTTP call was aborted. */
@@ -101,17 +118,28 @@ function isUpstreamTimeout(error: ApiError): boolean {
   return (
     error.status === 408 ||
     error.status === 504 ||
-    /DEADLINE_EXCEEDED|ETIMEDOUT|timed out|timeout/i.test(error.message)
+    /DEADLINE_EXCEEDED|ETIMEDOUT|timed out|timeout|deadline/i.test(error.message)
   );
 }
 
 /**
+ * A busy or glitching model. Free-tier Flash-Lite answers these with 503
+ * "high demand" or 500 "internal", and the same request usually works on the
+ * next try. These are not a used-up daily quota.
+ */
+function isOverloaded(error: ApiError): boolean {
+  return error.status === 500 || error.status === 502 || error.status === 503;
+}
+
+/**
  * Hidden reasoning makes a review miss Google's deadline and come back as
- * a 504. Flash 2.5 can turn thinking off. Gemini 3 keeps a minimal budget.
+ * a 504. Flash 2.5 can turn thinking off. Gemini 3 Flash-Lite's own default
+ * for structured JSON is MINIMAL; LOW spends the output budget on reasoning
+ * and a full-page screenshot can run until the server deadline.
  */
 function thinkingConfig(model: string): ThinkingConfig | undefined {
   if (/^gemini-2\.5-flash(?:-lite)?$/.test(model)) return { thinkingBudget: 0 };
-  if (/^gemini-3/.test(model)) return { thinkingLevel: ThinkingLevel.LOW };
+  if (/^gemini-3/.test(model)) return { thinkingLevel: ThinkingLevel.MINIMAL };
   return undefined;
 }
 
@@ -165,58 +193,92 @@ async function review(request: AnalysisRequest, signal: AbortSignal): Promise<An
   ];
 
   const ai = new GoogleGenAI({ apiKey });
-  let lastRateLimit: ApiError | undefined;
+  let lastError: ApiError | undefined;
+  const budget = new AbortController();
+  const startedAt = Date.now();
+  const budgetTimer = setTimeout(() => budget.abort(), GEMINI_BUDGET_MS);
+  const geminiSignal = AbortSignal.any([signal, budget.signal]);
+  const remainingBudget = () => Math.max(0, GEMINI_BUDGET_MS - (Date.now() - startedAt));
 
-  for (const model of modelsToTry()) {
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: [{ role: "user", parts }],
-        config: {
-          systemInstruction: buildSystemPrompt(request.locale),
-          temperature: 0.3,
-          maxOutputTokens: 2500,
-          responseMimeType: "application/json",
-          responseJsonSchema: analysisResultJsonSchema(),
-          mediaResolution: MediaResolution.MEDIA_RESOLUTION_MEDIUM,
-          thinkingConfig: thinkingConfig(model),
-          abortSignal: signal,
-          httpOptions: {
-            // This value is sent to Gemini as the server deadline. A screenshot
-            // review needs more than the 50s that was returning 504.
-            timeout: 90_000,
-            retryOptions: { attempts: 1 },
-          },
-        },
-      });
+  try {
+    for (const model of modelsToTry()) {
+      if (geminiSignal.aborted) break;
+      const timeout = remainingBudget();
+      // A new model needs a moment to answer. Starting one with less than a
+      // second left would only trip the shared deadline.
+      if (timeout < 1_000) break;
 
-      // Structured output is still a string. An empty body or invalid JSON is a shape error, not a success.
-      const text = response.text;
-      if (!text) throw new ReviewShapeError();
-
-      let parsed: unknown;
       try {
-        parsed = JSON.parse(text);
-      } catch {
-        throw new ReviewShapeError();
-      }
+        const response = await ai.models.generateContent({
+          model,
+          contents: [{ role: "user", parts }],
+          config: {
+            systemInstruction: buildSystemPrompt(request.locale),
+            temperature: 0.3,
+            maxOutputTokens: 2500,
+            responseMimeType: "application/json",
+            responseJsonSchema: analysisResultJsonSchema(),
+            mediaResolution: MediaResolution.MEDIA_RESOLUTION_MEDIUM,
+            thinkingConfig: thinkingConfig(model),
+            abortSignal: geminiSignal,
+            httpOptions: {
+              // Sent to Gemini as this attempt's server deadline, capped by
+              // whatever is left on the shared 90s clock.
+              timeout,
+              // Two short retries cover a 503 "high demand" or 500 "internal".
+              // 429 is this model's quota (RESOURCE_EXHAUSTED): retrying it
+              // spends the clock, so the loop switches to the fallback instead.
+              retryOptions: {
+                attempts: 3,
+                initialDelay: 1,
+                maxDelay: 4,
+                httpStatusCodes: [500, 502, 503],
+              },
+            },
+          },
+        });
 
-      const checked = analysisResultSchema.safeParse(parsed);
-      if (!checked.success) throw new ReviewShapeError();
+        // Structured output is still a string. An empty body or invalid JSON is a shape error, not a success.
+        const text = response.text;
+        if (!text) throw new ReviewShapeError();
 
-      const result = finalizeAnalysisResult(checked.data);
-      if (!result) throw new ReviewShapeError();
-      return result;
-    } catch (error) {
-      if (error instanceof ApiError && isRateLimited(error)) {
-        lastRateLimit = error;
-        continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          throw new ReviewShapeError();
+        }
+
+        const checked = analysisResultSchema.safeParse(parsed);
+        if (!checked.success) throw new ReviewShapeError();
+
+        const result = finalizeAnalysisResult(checked.data);
+        if (!result) throw new ReviewShapeError();
+        return result;
+      } catch (error) {
+        if (geminiSignal.aborted) {
+          if (!signal.aborted) throw new DOMException("The review timed out.", "AbortError");
+          throw error;
+        }
+        if (error instanceof ApiError && (isRateLimited(error) || isOverloaded(error))) {
+          lastError = error;
+          continue;
+        }
+        throw error;
       }
-      throw error;
     }
+  } finally {
+    clearTimeout(budgetTimer);
   }
 
-  throw lastRateLimit ?? new ApiError({ status: 429, message: "quota exceeded" });
+  if (signal.aborted) {
+    throw new DOMException("The review was cancelled.", "AbortError");
+  }
+  if (lastError && isRateLimited(lastError)) throw lastError;
+  if (budget.signal.aborted || remainingBudget() < 1_000) {
+    throw new DOMException("The review timed out.", "AbortError");
+  }
+  throw lastError ?? new ApiError({ status: 503, message: "model unavailable" });
 }
 
 /**
