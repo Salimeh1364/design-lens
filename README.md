@@ -1,5 +1,7 @@
 # Design Lens
 
+**Live demo:** https://designlens-app.vercel.app
+
 Design Lens is a design-critique studio for screens. Upload a UI screenshot or paste a public URL, and it returns notes on hierarchy, contrast, spacing, and typography: a score for each axis, what is off, what to change, and where on the screen the evidence sits.
 
 The interface is in English and German. The Gemini API key never leaves the server.

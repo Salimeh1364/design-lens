@@ -27,7 +27,21 @@ export function SourcePanel({ className = "", resetEpoch, onCritique }: SourcePa
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [website, setWebsite] = useState("");
+  const [handledEpoch, setHandledEpoch] = useState(resetEpoch);
   const previewRef = useRef<string | null>(null);
+
+  // A new epoch means the designer dismissed a review. Clear the inputs
+  // during render so the next paint is already the empty screenshot tab.
+  // The first epoch is 0, which is the initial visit and must not clear anything.
+  if (handledEpoch !== resetEpoch) {
+    setHandledEpoch(resetEpoch);
+    if (resetEpoch !== 0) {
+      setActive("screenshot");
+      setFile(null);
+      setPreviewUrl(null);
+      setWebsite("");
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -37,14 +51,10 @@ export function SourcePanel({ className = "", resetEpoch, onCritique }: SourcePa
 
   useEffect(() => {
     if (resetEpoch === 0) return;
-    // Drop the preview URL and both inputs so the source area matches a
-    // fresh visit. Local dropzone and URL errors remount with this epoch.
+    // The blob URL is an external resource. Release it after the preview
+    // state above has already dropped it from the screen.
     if (previewRef.current) URL.revokeObjectURL(previewRef.current);
     previewRef.current = null;
-    setFile(null);
-    setPreviewUrl(null);
-    setWebsite("");
-    setActive("screenshot");
   }, [resetEpoch]);
 
   /** Replaces the preview URL and revokes the previous object URL so the blob is not leaked. */

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import { IMAGE_MIME_TYPES, MAX_SCREENSHOT_BYTES } from "@/types/analysis";
 import { Button } from "./button";
 import { useLanguage } from "./language-provider";
@@ -44,7 +44,7 @@ export function ScreenshotDropzone({
   const [error, setError] = useState<string | null>(null);
 
   /** Accepts a PNG, JPEG, or WebP under 10 MB and names a clipboard image that has no filename. */
-  function takeFile(next: File | null): File | null {
+  const takeFile = useCallback((next: File | null): File | null => {
     if (!next) return null;
     const named = next.name.trim() ? next : namedClipboardFile(next);
     if (!ACCEPTED_TYPES.has(named.type)) {
@@ -58,7 +58,7 @@ export function ScreenshotDropzone({
     setError(null);
     onFileChange(named);
     return named;
-  }
+  }, [onFileChange, t.fileTooLarge, t.fileType]);
 
   useEffect(() => {
     // The listener lives on window so Ctrl+V works after a screenshot, even
@@ -83,7 +83,7 @@ export function ScreenshotDropzone({
 
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [onFileChange, t.fileTooLarge, t.fileType]);
+  }, [takeFile]);
 
   function onBoxPaste(event: ReactClipboardEvent<HTMLDivElement>) {
     // preventDefault keeps the bitmap out of the editable box. The preview
